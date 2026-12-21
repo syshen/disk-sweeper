@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub mod view;
+
 use crate::context::Context;
 use crate::tree::{NodeKind, Tree};
 
@@ -211,7 +213,12 @@ mod tests {
         let keys: Vec<&str> = s.dirs.keys().map(String::as_str).collect();
         assert_eq!(
             keys,
-            ["Library", "Library/Developer", "Library/Developer/Xcode", "Projects"]
+            [
+                "Library",
+                "Library/Developer",
+                "Library/Developer/Xcode",
+                "Projects"
+            ]
         );
         assert_eq!(s.dirs["Library/Developer"], 5 * G);
         assert_eq!(s.dirs["Projects"], 2 * G);
