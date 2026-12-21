@@ -2,7 +2,7 @@
 source: src/ui/mod.rs
 expression: t.backend()
 ---
-" disk-sweeper /h   Explore  [Suggest]                                           "
+" disk-sweeper /h   Explore  [Suggest]  History                                  "
 "┌ 清理建議 · a：顯示小於 10MB 的項目 ──────────────────────────────────────────┐" Hidden by multi-width symbols: [(3, " "), (5, " "), (7, " "), (9, " "), (15, " "), (17, " "), (19, " "), (21, " "), (23, " "), (31, " "), (33, " "), (35, " ")]
 "│▾ 開發工具  0 項 · 0B                                                         │" Hidden by multi-width symbols: [(4, " "), (6, " "), (8, " "), (10, " "), (16, " ")]
 "│▾ G┌ 確認清理 ────────────────────────────────────────────────────────────┐   │" Hidden by multi-width symbols: [(7, " "), (9, " "), (11, " "), (13, " ")]

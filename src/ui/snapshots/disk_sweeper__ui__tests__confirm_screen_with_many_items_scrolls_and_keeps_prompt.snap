@@ -2,7 +2,7 @@
 source: src/ui/mod.rs
 expression: render(&app).backend()
 ---
-" disk-sweeper /h  [Explore]  Suggest                                                                          "
+" disk-sweeper /h  [Explore]  Suggest   History                                                                "
 "┌ /h · 1B ───────────────────────────────────────────────────────────────────────────────────────────────────┐"
 "│ ▸ Projects                                  1B ████████████████████  受保護                                │" Hidden by multi-width symbols: [(72, " "), (74, " "), (76, " ")]
 "│     ┌ 確認清理 ───────────────────────────────────────────────────────────────────────────────────────┐    │" Hidden by multi-width symbols: [(9, " "), (11, " "), (13, " "), (15, " ")]

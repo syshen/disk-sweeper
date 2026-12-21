@@ -2,7 +2,7 @@
 source: src/ui/mod.rs
 expression: render(&sample_app()).backend()
 ---
-" disk-sweeper ~ · 共 228G · 可用 10.0G  [Explore]  Suggest                                                    " Hidden by multi-width symbols: [(19, " "), (29, " "), (31, " ")]
+" disk-sweeper ~ · 共 228G · 可用 10.0G  [Explore]  Suggest   History                                          " Hidden by multi-width symbols: [(19, " "), (29, " "), (31, " ")]
 "┌ ~ · 6.8G ──────────────────────────────────────────────────────────────────────────────────────────────────┐"
 "│ ▸ Library                                 3.0G █████████░░░░░░░░░░░  受保護                                │" Hidden by multi-width symbols: [(72, " "), (74, " "), (76, " ")]
 "│ ▸ Movies                                  2.0G ██████░░░░░░░░░░░░░░  受保護                                │" Hidden by multi-width symbols: [(72, " "), (74, " "), (76, " ")]

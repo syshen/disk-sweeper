@@ -1,5 +1,6 @@
 mod confirm;
 mod explore;
+mod history;
 mod overlay;
 mod result;
 mod suggest;
@@ -25,14 +26,11 @@ pub fn draw(f: &mut Frame, app: &App) {
     ])
     .areas(f.area());
     draw_header(f, header, app);
-    if app.tree.is_none() {
-        overlay::draw_scanning(f, body, app);
-    } else {
-        match app.mode {
-            Mode::Explore => explore::draw(f, body, app),
-            Mode::Suggest => suggest::draw(f, body, app),
-            Mode::History => {}
-        }
+    match app.mode {
+        Mode::History => history::draw(f, body, app),
+        _ if app.tree.is_none() => overlay::draw_scanning(f, body, app),
+        Mode::Explore => explore::draw(f, body, app),
+        Mode::Suggest => suggest::draw(f, body, app),
     }
     draw_footer(f, footer, app);
     match app.screen {
@@ -79,6 +77,8 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         tab(Mode::Explore, "Explore"),
         Span::raw(" "),
         tab(Mode::Suggest, "Suggest"),
+        Span::raw(" "),
+        tab(Mode::History, "History"),
     ];
     if app.dry_run {
         spans.push(Span::styled(
@@ -109,6 +109,18 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::Yellow),
         ));
     }
+    if app.bg_hint() {
+        info.push(Span::styled(
+            "   背景記錄空間中…",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    if let Some(e) = &app.history_error {
+        info.push(Span::styled(
+            format!("   {e}"),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
     if let Some(s) = &app.status {
         info.push(Span::styled(
             format!("   {s}"),
@@ -122,7 +134,9 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::Suggest => {
             " ↑↓/jk 移動  ⏎ 展開  space 標記  a 小項目  tab 切換  d 清理  r 重新掃描  ? 說明  q 離開"
         }
-        Mode::History => "",
+        Mode::History => {
+            " ←→/hl 日期  ↑↓/jk 選取  ⏎ 進入  esc 返回  tab 切換  r 重新掃描  ? 說明  q 離開"
+        }
     };
     let lines = vec![
         Line::from(info),
@@ -690,5 +704,166 @@ mod tests {
         });
         app.screen = Screen::Confirm;
         insta::assert_snapshot!(render(&app).backend());
+    }
+
+    mod history_screens {
+        use super::*;
+        use crate::app::Mode;
+        use crate::history::{Kind, Snapshot};
+        use chrono::{FixedOffset, NaiveDate, TimeZone};
+
+        const G: u64 = 1 << 30;
+
+        fn tz() -> FixedOffset {
+            FixedOffset::east_opt(8 * 3600).unwrap()
+        }
+
+        fn noon(day: u32) -> i64 {
+            tz().with_ymd_and_hms(2026, 12, day, 12, 0, 0)
+                .unwrap()
+                .timestamp()
+        }
+
+        fn snap(ts: i64, kind: Kind, total: u64, dirs: &[(&str, u64)]) -> Snapshot {
+            Snapshot {
+                ts,
+                kind,
+                total,
+                errors: 0,
+                dirs: dirs.iter().map(|(p, s)| (p.to_string(), *s)).collect(),
+            }
+        }
+
+        /// 掃描還沒完成（tree 為 None）、停在 History 分頁、今天是 12/10
+        fn hist_app(snaps: Vec<Snapshot>) -> App {
+            let mut app = base_app();
+            app.tz = tz();
+            for s in snaps {
+                app.history.push(s);
+            }
+            app.tick(noon(10) + 60);
+            let d10 = NaiveDate::from_ymd_opt(2026, 12, 10);
+            app.hist.cursor = d10;
+            app.hist.last = d10;
+            app.mode = Mode::History;
+            app
+        }
+
+        /// 12/06–12/10 每天一筆；12/08 有清理（.docker 變小）
+        fn five_days() -> App {
+            let snaps = (0..5u64)
+                .map(|i| {
+                    let lib = 200 + 5 * i;
+                    let proj = 30 + 3 * i;
+                    let docker = 10 + 2 * i - if i >= 2 { 8 } else { 0 };
+                    let kind = if i == 2 {
+                        Kind::Cleanup
+                    } else {
+                        Kind::Periodic
+                    };
+                    snap(
+                        noon(6 + i as u32),
+                        kind,
+                        (lib + proj + docker + 20) * G,
+                        &[
+                            ("Library", lib * G),
+                            ("Library/Developer", (80 + 4 * i) * G),
+                            ("Library/Application Support", (40 + i) * G),
+                            ("Library/Application Support/中文 App", (10 + i) * G),
+                            ("Projects", proj * G),
+                            (".docker", docker * G),
+                        ],
+                    )
+                })
+                .collect();
+            hist_app(snaps)
+        }
+
+        #[test]
+        fn history_screen() {
+            insta::assert_snapshot!(render(&five_days()).backend());
+        }
+
+        #[test]
+        fn history_drilled_into_library() {
+            let mut app = five_days();
+            app.hist.stack = vec!["Library".into()];
+            insta::assert_snapshot!(render(&app).backend());
+        }
+
+        /// 日期標籤那一列（區塊下框的上一列）
+        fn date_row(t: &Terminal<TestBackend>) -> String {
+            let b = t.backend().buffer();
+            let y = b.area.height - 4;
+            (0..b.area.width).map(|x| b[(x, y)].symbol()).collect()
+        }
+
+        #[test]
+        fn selected_date_label_always_shown() {
+            let mut app = five_days();
+            assert!(date_row(&render(&app)).contains("12/10"));
+            app.hist.cursor = NaiveDate::from_ymd_opt(2026, 12, 9);
+            assert!(date_row(&render(&app)).contains("12/9"));
+        }
+
+        #[test]
+        fn history_drilled_shows_cjk_name() {
+            let mut app = five_days();
+            app.hist.stack = vec!["Library".into(), "Library/Application Support".into()];
+            let t = render(&app);
+            insta::assert_snapshot!(t.backend());
+            assert!(format!("{:?}", t.backend()).contains("中文"));
+        }
+
+        #[test]
+        fn history_empty() {
+            let t = render(&hist_app(vec![]));
+            insta::assert_snapshot!(t.backend());
+            assert!(format!("{:?}", t.backend()).contains("還沒有紀錄"));
+        }
+
+        #[test]
+        fn history_only_other_snapshot() {
+            insta::assert_snapshot!(render(&hist_app(vec![snap(
+                noon(10),
+                Kind::Startup,
+                5 * G,
+                &[]
+            )]))
+            .backend());
+        }
+
+        #[test]
+        fn history_too_small() {
+            let app = five_days();
+            let mut t = Terminal::new(TestBackend::new(30, 10)).unwrap();
+            t.draw(|f| draw(f, &app)).unwrap();
+            assert!(format!("{:?}", t.backend()).contains("視窗太小"));
+        }
+
+        #[test]
+        fn history_visible_while_scanning() {
+            let text = format!("{:?}", render(&five_days()).backend());
+            assert!(text.contains("空間歷史"));
+            assert!(!text.contains("掃描中"));
+        }
+
+        #[test]
+        fn history_footer_and_hints() {
+            let mut app = five_days();
+            app.bg_running = true;
+            app.history_error = Some("無法寫入空間歷史：磁碟已滿".into());
+            let text = format!("{:?}", render(&app).backend());
+            assert!(text.contains("背景記錄空間中"));
+            assert!(text.contains("無法寫入空間歷史"));
+            assert!(text.contains("esc 返回"));
+        }
+
+        #[test]
+        fn drawing_records_visible_columns() {
+            let app = five_days();
+            render(&app);
+            assert!(app.hist.cols.get() >= 7);
+        }
     }
 }
