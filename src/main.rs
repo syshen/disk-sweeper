@@ -11,6 +11,7 @@ use disk_sweeper::action::{self, journal::ActionLog, SystemTrash};
 use disk_sweeper::app::{App, Effect};
 use disk_sweeper::context::Context;
 use disk_sweeper::docker::{self, SystemDocker};
+use disk_sweeper::history::{self, History, Kind, Snapshot};
 use disk_sweeper::safety::{self, ApprovedDocker, ApprovedTarget};
 use disk_sweeper::scan::{self, ScanEvent, ScanOptions};
 use disk_sweeper::tree::NodeId;
@@ -107,13 +108,73 @@ fn main() -> Result<()> {
 
     let rx = spawn_scan(&root, &opts, &ctx);
     let now = chrono::Local::now().timestamp();
+    let recording = root == ctx.home;
+    let history_file = history::history_path(&ctx);
     let mut app = App::new(ctx, cli.dry_run, disk::disk_info(&root).ok(), now);
+    app.history = History::load(&history_file);
+    app.set_recording(recording);
     app.expect_docker();
     // ratatui::init 會安裝 panic hook，panic 時也會恢復終端機
     let mut terminal = ratatui::init();
-    let res = run(&mut terminal, &mut app, rx, &root, &opts);
+    let res = run(&mut terminal, &mut app, rx, &root, &opts, &history_file);
     ratatui::restore();
     res
+}
+
+/// 背景記錄用的掃描：少用一點執行緒，進度事件丟掉，只送回快照（樹在執行緒結束時釋放）
+fn spawn_snapshot(root: &Path, opts: &ScanOptions, kind: Kind) -> mpsc::Receiver<Snapshot> {
+    let (tx, rx) = mpsc::channel();
+    let root = root.to_path_buf();
+    let opts = ScanOptions {
+        threads: 2,
+        ..opts.clone()
+    };
+    std::thread::spawn(move || {
+        let (progress_tx, _progress_rx) = mpsc::channel();
+        let r = scan::scan(&root, &opts, &progress_tx);
+        let ts = chrono::Local::now().timestamp();
+        let _ = tx.send(Snapshot::from_tree(
+            &r.tree,
+            ts,
+            kind,
+            r.errors.len() as u64,
+        ));
+    });
+    rx
+}
+
+/// 背景記錄：需要時啟動背景掃描、收下完成的快照、把待寫的快照寫進歷史檔
+fn pump_history(
+    app: &mut App,
+    bg: &mut Option<mpsc::Receiver<Snapshot>>,
+    root: &Path,
+    opts: &ScanOptions,
+    file: &Path,
+) {
+    let now = chrono::Local::now().timestamp();
+    if let Some(kind) = app.tick(now) {
+        *bg = Some(spawn_snapshot(root, opts, kind));
+    }
+    if let Some(rx) = bg {
+        match rx.try_recv() {
+            Ok(s) => {
+                app.on_snapshot(s);
+                *bg = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                app.bg_running = false;
+                app.on_history_write_failed("背景掃描失敗".into(), now);
+                *bg = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    for s in app.take_pending_writes() {
+        match History::append(file, &s) {
+            Ok(()) => app.on_history_written(s),
+            Err(e) => app.on_history_write_failed(e.to_string(), now),
+        }
+    }
 }
 
 /// 背景掃描；完成後先送出 `Done`，再逐一用 git 檢查 worktree 候選、送出 `Worktrees`。
@@ -162,12 +223,15 @@ fn run(
     mut rx: mpsc::Receiver<ScanEvent>,
     root: &Path,
     opts: &ScanOptions,
+    history_file: &Path,
 ) -> Result<()> {
+    let mut bg = None;
     while !app.quit {
         terminal.draw(|f| ui::draw(f, app))?;
         while let Ok(ev) = rx.try_recv() {
             app.on_scan_event(ev);
         }
+        pump_history(app, &mut bg, root, opts, history_file);
         if !event::poll(Duration::from_millis(50))? {
             continue;
         }

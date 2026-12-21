@@ -542,13 +542,19 @@ impl App {
         let kind = if self.cleanup_pending {
             self.cleanup_pending = false;
             Kind::Cleanup
-        } else if history::should_record_periodic(self.history.last_ts(), now) {
+        } else if history::should_record_periodic(self.last_recorded_ts(), now) {
             Kind::Periodic
         } else {
             return None;
         };
         self.bg_running = true;
         Some(kind)
+    }
+
+    /// 最後一筆紀錄的時間，含還沒寫進檔案的快照
+    fn last_recorded_ts(&self) -> Option<i64> {
+        let pending = self.pending_writes.iter().map(|s| s.ts).max();
+        self.history.last_ts().max(pending)
     }
 
     /// 背景記錄掃描完成；不動畫面上的樹與標記
@@ -1725,6 +1731,14 @@ mod history_tests {
         assert_eq!(w[0].kind, Kind::Startup);
         assert_eq!(w[0].dirs.get("Library"), Some(&(2 * G)));
         assert!(app.take_pending_writes().is_empty());
+    }
+
+    #[test]
+    fn unwritten_startup_snapshot_counts_as_recent() {
+        let mut app = new_app(true);
+        app.history.push(snap(noon(1), Kind::Periodic, &[])); // 很久以前
+        done(&mut app); // startup 快照排入待寫，還沒寫進檔案
+        assert_eq!(app.tick(noon(10) + 60), None);
     }
 
     #[test]
