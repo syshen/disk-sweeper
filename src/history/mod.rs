@@ -120,6 +120,9 @@ impl Snapshot {
 #[derive(Default, Debug)]
 pub struct History {
     pub snaps: Vec<Snapshot>,
+    /// 最近一次記錄的時間（檔案中的最後一行，或之後 push 的那筆）。
+    /// 不用 snaps 的最大值：時鐘曾被調快留下的未來紀錄，會讓「該不該記錄」一直成立。
+    last_recorded: Option<i64>,
 }
 
 impl History {
@@ -131,8 +134,12 @@ impl History {
             .filter_map(|l| serde_json::from_str::<Line>(l).ok())
             .filter_map(Snapshot::from_line)
             .collect();
+        let last_recorded = snaps.last().map(|s| s.ts);
         snaps.sort_by_key(|s| s.ts);
-        History { snaps }
+        History {
+            snaps,
+            last_recorded,
+        }
     }
 
     /// 附加一行。上一行若寫到一半（沒有換行），先補換行，避免接在殘行後面一起壞掉。
@@ -161,11 +168,13 @@ impl History {
 
     pub fn push(&mut self, s: Snapshot) {
         let i = self.snaps.partition_point(|x| x.ts <= s.ts);
+        self.last_recorded = Some(s.ts);
         self.snaps.insert(i, s);
     }
 
+    /// 最近一次記錄的時間（依記錄順序，不是最大的 ts）
     pub fn last_ts(&self) -> Option<i64> {
-        self.snaps.last().map(|s| s.ts)
+        self.last_recorded
     }
 }
 
@@ -289,10 +298,11 @@ mod tests {
         History::append(&p, &snap(9, &[])).unwrap();
         History::append(&p, &snap(3, &[])).unwrap();
         let mut h = History::load(&p);
+        assert_eq!(h.last_ts(), Some(3)); // 檔案的最後一行
         h.push(snap(5, &[]));
         let ts: Vec<i64> = h.snaps.iter().map(|s| s.ts).collect();
         assert_eq!(ts, [3, 5, 9]);
-        assert_eq!(h.last_ts(), Some(9));
+        assert_eq!(h.last_ts(), Some(5)); // 依記錄順序，不是最大值
         assert_eq!(History::default().last_ts(), None);
     }
 

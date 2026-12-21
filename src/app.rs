@@ -404,7 +404,7 @@ impl App {
                     Mode::Suggest => Mode::History,
                     Mode::History => Mode::Explore,
                 };
-                if self.mode == Mode::History && self.hist.cursor.is_none() {
+                if self.mode == Mode::History {
                     let today = self.today();
                     self.hist.cursor = Some(today);
                     self.hist.last = Some(today);
@@ -495,6 +495,9 @@ impl App {
             }
             _ => {}
         }
+        // 可見範圍改變後分段可能變少
+        let n = self.hist_segments().len();
+        self.hist.seg = self.hist.seg.min(n.saturating_sub(1));
     }
 
     fn today(&self) -> NaiveDate {
@@ -535,7 +538,16 @@ impl App {
 
     /// 主迴圈每一圈以牆上時鐘呼叫；回傳要啟動的背景記錄掃描
     pub fn tick(&mut self, now: i64) -> Option<Kind> {
+        let before = self.today();
         self.wall_now = now;
+        let today = self.today();
+        // 開著跨過午夜：停在「今天」的圖跟著往前，游標原本在今天也跟著走
+        if today > before && self.hist.last == Some(before) {
+            self.hist.last = Some(today);
+            if self.hist.cursor == Some(before) {
+                self.hist.cursor = Some(today);
+            }
+        }
         if !self.recording || self.bg_running || self.tree.is_none() || now < self.retry_after {
             return None;
         }
@@ -1739,6 +1751,53 @@ mod history_tests {
         app.history.push(snap(noon(1), Kind::Periodic, &[])); // 很久以前
         done(&mut app); // startup 快照排入待寫，還沒寫進檔案
         assert_eq!(app.tick(noon(10) + 60), None);
+    }
+
+    #[test]
+    fn future_record_triggers_only_one_background_scan() {
+        let mut app = recording_app();
+        app.history.push(snap(noon(30), Kind::Periodic, &[])); // 時鐘曾被調快留下的紀錄
+        let now = noon(11);
+        assert_eq!(app.tick(now), Some(Kind::Periodic));
+        app.on_snapshot(snap(now, Kind::Periodic, &[]));
+        for s in app.take_pending_writes() {
+            app.on_history_written(s);
+        }
+        assert_eq!(app.tick(now + 60), None);
+    }
+
+    #[test]
+    fn history_view_follows_today_while_left_open() {
+        let mut app = history_app(); // 今天 12/10，停在 12/10
+        let d = |n| NaiveDate::from_ymd_opt(2026, 12, n);
+        app.tick(noon(12));
+        assert_eq!((app.hist.cursor, app.hist.last), (d(12), d(12)));
+        // 游標移開今天時，只把可見範圍跟上，游標不動
+        app.on_key(code(KeyCode::Left));
+        app.tick(noon(13));
+        assert_eq!((app.hist.cursor, app.hist.last), (d(11), d(13)));
+    }
+
+    #[test]
+    fn reentering_history_jumps_to_today() {
+        let mut app = history_app();
+        app.on_key(code(KeyCode::Left));
+        app.on_key(code(KeyCode::Tab)); // Explore
+        app.tick(noon(15));
+        app.on_key(code(KeyCode::Tab)); // Suggest
+        app.on_key(code(KeyCode::Tab)); // History
+        let d15 = NaiveDate::from_ymd_opt(2026, 12, 15);
+        assert_eq!((app.hist.cursor, app.hist.last), (d15, d15));
+    }
+
+    #[test]
+    fn segment_selection_clamped_after_scrolling() {
+        let mut app = history_app();
+        app.hist.seg = 4; // 只有 1 個分段（Library）
+        app.on_key(code(KeyCode::Left));
+        assert_eq!(app.hist.seg, 0);
+        app.on_key(code(KeyCode::Enter));
+        assert_eq!(app.hist_dir(), "Library");
     }
 
     #[test]
