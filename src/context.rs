@@ -34,6 +34,11 @@ impl Context {
     pub fn log_dir(&self) -> PathBuf {
         self.home.join("Library/Logs/disk-sweeper")
     }
+
+    /// 本工具自己的資料（空間歷史）
+    pub fn data_dir(&self) -> PathBuf {
+        self.home.join("Library/Application Support/disk-sweeper")
+    }
 }
 
 #[cfg(test)]
@@ -47,6 +52,9 @@ mod tests {
         assert_eq!(ctx.home, dir.path().canonicalize().unwrap());
         assert_eq!(ctx.home_dev, std::fs::metadata(dir.path()).unwrap().dev());
         assert!(ctx.log_dir().ends_with("Library/Logs/disk-sweeper"));
+        assert!(ctx
+            .data_dir()
+            .ends_with("Library/Application Support/disk-sweeper"));
     }
 
     #[test]

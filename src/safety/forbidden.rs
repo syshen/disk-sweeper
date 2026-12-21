@@ -31,6 +31,7 @@ pub const PROTECTED_TREE: &[&str] = &[
     "Library/Preferences",
     "Library/CloudStorage",
     "Library/Logs/disk-sweeper",
+    "Library/Application Support/disk-sweeper",
     ".ssh",
     ".gnupg",
     ".config",
@@ -115,6 +116,9 @@ mod tests {
             "Library/Mobile Documents/com~apple~CloudDocs"
         ));
         assert!(is_protected_tree_rel("Library/Logs/disk-sweeper"));
+        assert!(is_protected_tree_rel(
+            "Library/Application Support/disk-sweeper/history.jsonl"
+        ));
         assert!(!is_protected_tree_rel("Library"));
         assert!(!is_protected_tree_rel(""));
     }
