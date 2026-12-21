@@ -1,13 +1,17 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use chrono::{Days, FixedOffset, Local, NaiveDate, Offset};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::action::{procs, ActionResult, Outcome};
 use crate::context::Context;
 use crate::disk::DiskInfo;
 use crate::docker;
+use crate::history::view::{self, DayCol};
+use crate::history::{self, History, Kind, Snapshot};
 use crate::risk::{Handling, Risk, ToolCommand};
 use crate::rules::{self, Category, Suggestion};
 use crate::safety::{self, ApprovedDocker, ApprovedTarget, Candidate, DockerVerdict, Verdict};
@@ -21,11 +25,31 @@ const SMALL_ITEM: u64 = 10 << 20;
 const SCAN_STALL: Duration = Duration::from_secs(3);
 /// 確認清單 PgUp / PgDn 一次捲動的項目數
 const CONFIRM_PAGE: usize = 10;
+/// History 繪製前還不知道可見欄數時，按鍵以此計算
+const DEFAULT_HIST_COLS: usize = 30;
+/// 歷史檔寫不進去時，隔多久再試一次背景記錄
+const HISTORY_RETRY_SECS: i64 = 3_600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Explore,
     Suggest,
+    History,
+}
+
+/// History 分頁的瀏覽狀態
+#[derive(Debug, Default)]
+pub struct HistoryView {
+    /// 往下鑽的目錄（相對於 home）；空的代表 `$HOME`
+    pub stack: Vec<String>,
+    /// 選取的日期
+    pub cursor: Option<NaiveDate>,
+    /// 可見範圍的最後一天
+    pub last: Option<NaiveDate>,
+    /// 選取的分段（不含「其他」）
+    pub seg: usize,
+    /// 繪製時寫入的可見欄數；0 代表還沒畫過
+    pub cols: Cell<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +137,20 @@ pub struct App {
     /// 最近一次掃描進度的目前路徑改變的時間
     pub last_progress_change: Instant,
     now: i64,
+    pub history: History,
+    /// 掃描根目錄是 home 時才記錄
+    pub recording: bool,
+    pub tz: FixedOffset,
+    pub hist: HistoryView,
+    /// 背景記錄掃描進行中
+    pub bg_running: bool,
+    /// 最近一次寫入歷史檔失敗的訊息；寫入成功時清掉
+    pub history_error: Option<String>,
+    next_done_kind: Kind,
+    cleanup_pending: bool,
+    retry_after: i64,
+    pending_writes: Vec<Snapshot>,
+    wall_now: i64,
 }
 
 impl App {
@@ -146,6 +184,17 @@ impl App {
             quit: false,
             last_progress_change: Instant::now(),
             now,
+            history: History::default(),
+            recording: false,
+            tz: Local::now().offset().fix(),
+            hist: HistoryView::default(),
+            bg_running: false,
+            history_error: None,
+            next_done_kind: Kind::Startup,
+            cleanup_pending: false,
+            retry_after: 0,
+            pending_writes: Vec::new(),
+            wall_now: 0,
         }
     }
 
@@ -158,6 +207,15 @@ impl App {
                 self.progress = p;
             }
             ScanEvent::Done(r) => {
+                if self.recording {
+                    let errors = r.errors.len() as u64;
+                    self.pending_writes.push(Snapshot::from_tree(
+                        &r.tree,
+                        self.now,
+                        self.next_done_kind,
+                        errors,
+                    ));
+                }
                 self.needs_fda = scan::needs_full_disk_access(&r.errors, &self.ctx.home);
                 self.errors = r.errors;
                 self.worktrees.clear();
@@ -340,18 +398,26 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.screen = Screen::Help,
             KeyCode::Char('u') => self.screen = Screen::Errors,
-            _ if self.tree.is_none() => {}
             KeyCode::Tab => {
                 self.mode = match self.mode {
                     Mode::Explore => Mode::Suggest,
-                    Mode::Suggest => Mode::Explore,
+                    Mode::Suggest => Mode::History,
+                    Mode::History => Mode::Explore,
+                };
+                if self.mode == Mode::History && self.hist.cursor.is_none() {
+                    let today = self.today();
+                    self.hist.cursor = Some(today);
+                    self.hist.last = Some(today);
                 }
             }
+            KeyCode::Char('r') if self.tree.is_some() => return Some(Effect::Rescan),
+            code if self.mode == Mode::History => self.on_history_key(code),
+            _ if self.tree.is_none() => {}
             KeyCode::Char('d') => self.begin_confirm(),
-            KeyCode::Char('r') => return Some(Effect::Rescan),
             code => match self.mode {
                 Mode::Explore => self.on_explore_key(code),
                 Mode::Suggest => self.on_suggest_key(code),
+                Mode::History => {}
             },
         }
         None
@@ -387,6 +453,126 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn on_history_key(&mut self, code: KeyCode) {
+        let today = self.today();
+        let cols = self.hist_cols() as u64;
+        let (Some(cursor), Some(last)) = (self.hist.cursor, self.hist.last) else {
+            return;
+        };
+        match code {
+            KeyCode::Left | KeyCode::Char('h') => {
+                let c = cursor - Days::new(1);
+                self.hist.cursor = Some(c);
+                if c < last - Days::new(cols - 1) {
+                    self.hist.last = Some(c + Days::new(cols - 1));
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                let c = (cursor + Days::new(1)).min(today);
+                self.hist.cursor = Some(c);
+                if c > last {
+                    self.hist.last = Some(c);
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.hist.seg = self.hist.seg.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                let n = self.hist_segments().len();
+                self.hist.seg = (self.hist.seg + 1).min(n.saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                if view::can_drill(self.hist_dir()) {
+                    if let Some(seg) = self.hist_segments().into_iter().nth(self.hist.seg) {
+                        self.hist.stack.push(seg.dir);
+                        self.hist.seg = 0;
+                    }
+                }
+            }
+            KeyCode::Esc | KeyCode::Backspace => {
+                self.hist.stack.pop();
+                self.hist.seg = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn today(&self) -> NaiveDate {
+        let now = if self.wall_now == 0 {
+            self.now
+        } else {
+            self.wall_now
+        };
+        view::date_of(now, &self.tz)
+    }
+
+    fn hist_cols(&self) -> usize {
+        match self.hist.cols.get() {
+            0 => DEFAULT_HIST_COLS,
+            n => n,
+        }
+    }
+
+    /// 目前檢視的目錄；`""` 代表 `$HOME`
+    pub fn hist_dir(&self) -> &str {
+        self.hist.stack.last().map_or("", String::as_str)
+    }
+
+    /// 可見範圍的每一天
+    pub fn hist_columns(&self) -> Vec<DayCol> {
+        let last = self.hist.last.unwrap_or_else(|| self.today());
+        let first = last - Days::new(self.hist_cols() as u64 - 1);
+        view::columns(&self.history, &self.tz, first, last)
+    }
+
+    pub fn hist_segments(&self) -> Vec<view::Segment> {
+        view::segments(&self.history, &self.hist_columns(), self.hist_dir())
+    }
+
+    pub fn set_recording(&mut self, on: bool) {
+        self.recording = on;
+    }
+
+    /// 主迴圈每一圈以牆上時鐘呼叫；回傳要啟動的背景記錄掃描
+    pub fn tick(&mut self, now: i64) -> Option<Kind> {
+        self.wall_now = now;
+        if !self.recording || self.bg_running || self.tree.is_none() || now < self.retry_after {
+            return None;
+        }
+        let kind = if self.cleanup_pending {
+            self.cleanup_pending = false;
+            Kind::Cleanup
+        } else if history::should_record_periodic(self.history.last_ts(), now) {
+            Kind::Periodic
+        } else {
+            return None;
+        };
+        self.bg_running = true;
+        Some(kind)
+    }
+
+    /// 背景記錄掃描完成；不動畫面上的樹與標記
+    pub fn on_snapshot(&mut self, s: Snapshot) {
+        self.bg_running = false;
+        self.pending_writes.push(s);
+    }
+
+    pub fn take_pending_writes(&mut self) -> Vec<Snapshot> {
+        std::mem::take(&mut self.pending_writes)
+    }
+
+    pub fn on_history_written(&mut self, s: Snapshot) {
+        self.history_error = None;
+        self.history.push(s);
+    }
+
+    pub fn on_history_write_failed(&mut self, err: String, now: i64) {
+        self.history_error = Some(format!("無法寫入空間歷史：{err}"));
+        self.retry_after = now + HISTORY_RETRY_SECS;
+    }
+
+    pub fn bg_hint(&self) -> bool {
+        self.bg_running
     }
 
     fn set_explore_cursor(&mut self, cursor: usize) {
@@ -727,10 +913,14 @@ impl App {
             .collect();
         self.freed = freed;
         self.screen = Screen::Result;
+        if !self.dry_run && self.results.iter().any(|r| r.outcome == Outcome::Done) {
+            self.cleanup_pending = true;
+        }
     }
 
     /// 重新掃描前清掉上一次的結果；標記指向舊樹的節點，一併清除
     pub fn begin_rescan(&mut self, disk: Option<DiskInfo>, now: i64) {
+        self.next_done_kind = Kind::Rescan;
         self.disk = disk;
         self.now = now;
         self.progress = Progress::default();
@@ -854,19 +1044,22 @@ mod tests {
         assert_eq!(app.mode, Mode::Suggest);
         assert_eq!(app.suggest_cursor, 0);
         app.on_key(code(KeyCode::Tab));
-        assert_eq!(app.mode, Mode::Explore);
+        assert_eq!(app.mode, Mode::History);
     }
 
     #[test]
-    fn keys_are_ignored_while_scanning_except_quit() {
+    fn keys_are_ignored_while_scanning_except_quit_and_tab() {
         let ctx = Context {
             home: PathBuf::from("/h"),
             home_dev: 0,
             path_var: OsString::new(),
         };
         let mut app = App::new(ctx, false, None, 0);
-        app.on_key(code(KeyCode::Tab));
-        assert_eq!(app.mode, Mode::Explore);
+        assert!(app.on_key(key('r')).is_none());
+        app.on_key(key('d'));
+        assert_eq!(app.screen, Screen::Main);
+        app.on_key(code(KeyCode::Tab)); // History 不需要樹，掃描中也可以切換
+        assert_eq!(app.mode, Mode::Suggest);
         app.on_key(key('q'));
         assert!(app.quit);
     }
@@ -1195,6 +1388,7 @@ mod tests {
         app.on_key(key(' ')); // 整組標記只會標到可移除的
         assert_eq!(app.marks.keys().copied().collect::<Vec<_>>(), vec![a]);
 
+        app.on_key(code(KeyCode::Tab)); // History
         app.on_key(code(KeyCode::Tab)); // Explore
         app.on_key(key('l')); // 進入 Projects
         app.on_key(key(' ')); // wt-b 最大、排第一：無法標記
@@ -1429,5 +1623,304 @@ mod tests {
         )));
         assert!(app.docker_items().is_empty());
         assert_eq!(app.suggest_rows().len(), Category::ALL.len() + 1);
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::action::Outcome;
+    use crate::history::{Kind, Snapshot};
+    use crate::scan::ScanResult;
+    use crate::tree::testutil::tree_from;
+    use chrono::{FixedOffset, NaiveDate, TimeZone};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    const G: u64 = 1 << 30;
+
+    fn tz() -> FixedOffset {
+        FixedOffset::east_opt(8 * 3600).unwrap()
+    }
+
+    /// 12 月 `day` 日當地中午
+    fn noon(day: u32) -> i64 {
+        tz().with_ymd_and_hms(2026, 12, day, 12, 0, 0)
+            .unwrap()
+            .timestamp()
+    }
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn code(k: KeyCode) -> KeyEvent {
+        KeyEvent::new(k, KeyModifiers::NONE)
+    }
+
+    fn done(app: &mut App) {
+        app.on_scan_event(ScanEvent::Done(ScanResult {
+            git_dirs: vec![],
+            tree: tree_from(
+                "/h",
+                &[("Library/Caches/x", 2 * G), ("Projects/web/a.js", 100)],
+            ),
+            errors: vec![],
+            elapsed: Duration::ZERO,
+        }));
+    }
+
+    fn new_app(recording: bool) -> App {
+        let ctx = Context {
+            home: PathBuf::from("/h"),
+            home_dev: 0,
+            path_var: OsString::new(),
+        };
+        let mut app = App::new(ctx, false, None, noon(10));
+        app.tz = tz();
+        app.set_recording(recording);
+        app
+    }
+
+    /// 已記錄中、啟動掃描已完成、待寫已清空
+    fn recording_app() -> App {
+        let mut app = new_app(true);
+        done(&mut app);
+        for s in app.take_pending_writes() {
+            app.on_history_written(s);
+        }
+        app
+    }
+
+    fn snap(ts: i64, kind: Kind, dirs: &[(&str, u64)]) -> Snapshot {
+        Snapshot {
+            ts,
+            kind,
+            total: 100 * G,
+            errors: 0,
+            dirs: dirs.iter().map(|(p, s)| (p.to_string(), *s)).collect(),
+        }
+    }
+
+    fn cleaned(app: &mut App) {
+        let r = ActionResult {
+            path: PathBuf::from("/h/x"),
+            size: 1,
+            handling: Handling::Delete,
+            outcome: Outcome::Done,
+            output: None,
+        };
+        let t = app.tree.as_ref().unwrap();
+        let id = t.child_named(t.root(), "Projects").unwrap();
+        app.on_executed(vec![(id, r)], vec![], None);
+    }
+
+    #[test]
+    fn done_queues_startup_snapshot_when_recording() {
+        let mut app = new_app(true);
+        done(&mut app);
+        let w = app.take_pending_writes();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].kind, Kind::Startup);
+        assert_eq!(w[0].dirs.get("Library"), Some(&(2 * G)));
+        assert!(app.take_pending_writes().is_empty());
+    }
+
+    #[test]
+    fn done_after_rescan_is_rescan_kind() {
+        let mut app = recording_app();
+        app.begin_rescan(None, noon(11));
+        done(&mut app);
+        let w = app.take_pending_writes();
+        assert_eq!(w[0].kind, Kind::Rescan);
+        assert_eq!(w[0].ts, noon(11));
+    }
+
+    #[test]
+    fn no_snapshot_when_not_recording() {
+        let mut app = new_app(false);
+        done(&mut app);
+        assert!(app.take_pending_writes().is_empty());
+        assert_eq!(app.tick(noon(20)), None);
+    }
+
+    #[test]
+    fn tick_starts_periodic_once_per_day() {
+        let mut app = recording_app();
+        let now = noon(10) + 86_400;
+        assert_eq!(app.tick(now - 60), None);
+        assert_eq!(app.tick(now), Some(Kind::Periodic));
+        assert!(app.bg_running);
+        assert_eq!(app.tick(now), None);
+        app.on_snapshot(snap(now, Kind::Periodic, &[]));
+        assert!(!app.bg_running);
+        for s in app.take_pending_writes() {
+            app.on_history_written(s);
+        }
+        assert_eq!(app.tick(now + 60), None);
+    }
+
+    #[test]
+    fn tick_waits_for_foreground_scan() {
+        let mut app = recording_app();
+        app.begin_rescan(None, noon(12));
+        assert_eq!(app.tick(noon(12)), None);
+    }
+
+    #[test]
+    fn cleanup_triggers_background_scan_even_if_recent() {
+        let mut app = recording_app();
+        cleaned(&mut app);
+        assert_eq!(app.tick(noon(10) + 60), Some(Kind::Cleanup));
+        app.on_snapshot(snap(noon(10) + 120, Kind::Cleanup, &[]));
+        assert_eq!(app.tick(noon(10) + 180), None);
+    }
+
+    #[test]
+    fn cleanup_during_background_scan_runs_after_it() {
+        let mut app = recording_app();
+        assert_eq!(app.tick(noon(11)), Some(Kind::Periodic));
+        cleaned(&mut app);
+        assert_eq!(app.tick(noon(11) + 10), None);
+        app.on_snapshot(snap(noon(11) + 20, Kind::Periodic, &[]));
+        assert_eq!(app.tick(noon(11) + 30), Some(Kind::Cleanup));
+    }
+
+    #[test]
+    fn dry_run_cleanup_not_recorded() {
+        let mut app = recording_app();
+        app.dry_run = true;
+        cleaned(&mut app);
+        assert_eq!(app.tick(noon(10) + 60), None);
+    }
+
+    #[test]
+    fn write_failure_backs_off_one_hour() {
+        let mut app = recording_app();
+        let now = noon(11);
+        assert_eq!(app.tick(now), Some(Kind::Periodic));
+        app.on_snapshot(snap(now, Kind::Periodic, &[]));
+        for _ in app.take_pending_writes() {
+            app.on_history_write_failed("磁碟已滿".into(), now);
+        }
+        assert!(app
+            .history_error
+            .as_deref()
+            .is_some_and(|e| e.contains("無法寫入空間歷史") && e.contains("磁碟已滿")));
+        assert_eq!(app.tick(now + 60), None);
+        assert_eq!(app.tick(now + 3_600), Some(Kind::Periodic));
+    }
+
+    #[test]
+    fn background_snapshot_keeps_user_state() {
+        let mut app = recording_app();
+        app.mode = Mode::Explore;
+        app.on_key(key('j')); // Projects（Library 本身受保護）
+        app.on_key(key(' '));
+        app.on_key(code(KeyCode::Enter));
+        let (marks, explore) = (app.marks.len(), app.explore.clone());
+        let nodes = app.tree.as_ref().unwrap().len();
+        assert_eq!(app.tick(noon(11)), Some(Kind::Periodic));
+        app.on_snapshot(snap(noon(11), Kind::Periodic, &[]));
+        assert_eq!(app.marks.len(), marks);
+        assert_eq!(marks, 1);
+        assert_eq!(app.explore, explore);
+        assert_eq!(app.mode, Mode::Explore);
+        assert_eq!(app.tree.as_ref().unwrap().len(), nodes);
+    }
+
+    #[test]
+    fn tab_cycles_three_modes_and_works_while_scanning() {
+        let mut app = new_app(true);
+        assert!(app.tree.is_none());
+        assert_eq!(app.mode, Mode::Explore);
+        app.on_key(code(KeyCode::Tab));
+        assert_eq!(app.mode, Mode::Suggest);
+        app.on_key(code(KeyCode::Tab));
+        assert_eq!(app.mode, Mode::History);
+        app.on_key(code(KeyCode::Tab));
+        assert_eq!(app.mode, Mode::Explore);
+    }
+
+    fn history_app() -> App {
+        let mut app = recording_app();
+        app.history.push(snap(
+            noon(8),
+            Kind::Periodic,
+            &[("Library", 10 * G), ("Library/Developer", 5 * G)],
+        ));
+        app.history.push(snap(
+            noon(9),
+            Kind::Periodic,
+            &[("Library", 20 * G), ("Library/Developer", 15 * G)],
+        ));
+        // 12/10 最後一筆（取代 recording_app 的 startup 那筆）
+        app.history.push(snap(
+            noon(10) + 30,
+            Kind::Periodic,
+            &[("Library", 30 * G), ("Library/Developer", 25 * G)],
+        ));
+        // 設定 wall_now；最後一筆是 recording_app 的 startup（12/10 中午），不到一天不會觸發掃描
+        assert_eq!(app.tick(noon(10) + 60), None);
+        app.mode = Mode::Suggest;
+        app.on_key(code(KeyCode::Tab));
+        assert_eq!(app.mode, Mode::History);
+        app
+    }
+
+    #[test]
+    fn history_keys_move_cursor_and_drill() {
+        let mut app = history_app();
+        let d10 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        assert_eq!(app.hist.cursor, Some(d10));
+        assert_eq!(app.hist.last, Some(d10));
+        app.on_key(code(KeyCode::Right)); // 不超過今天
+        assert_eq!(app.hist.cursor, Some(d10));
+        app.on_key(code(KeyCode::Left));
+        assert_eq!(app.hist.cursor, d10.pred_opt());
+        app.on_key(code(KeyCode::Enter));
+        assert_eq!(app.hist_dir(), "Library");
+        app.on_key(code(KeyCode::Enter));
+        assert_eq!(app.hist_dir(), "Library/Developer");
+        app.on_key(code(KeyCode::Backspace));
+        app.on_key(code(KeyCode::Esc));
+        assert_eq!(app.hist_dir(), "");
+    }
+
+    #[test]
+    fn history_cursor_scrolls_visible_range() {
+        let mut app = history_app();
+        app.hist.cols.set(7);
+        for _ in 0..7 {
+            app.on_key(key('h'));
+        }
+        let d3 = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        assert_eq!(app.hist.cursor, Some(d3));
+        assert_eq!(app.hist.last, NaiveDate::from_ymd_opt(2026, 12, 9));
+        assert_eq!(app.hist_columns().len(), 7);
+        assert_eq!(app.hist_columns()[0].date, d3);
+    }
+
+    #[test]
+    fn cannot_drill_at_depth_three() {
+        let mut app = history_app();
+        app.hist.stack = vec![
+            "Library".into(),
+            "Library/Developer".into(),
+            "Library/Developer/Xcode".into(),
+        ];
+        app.on_key(code(KeyCode::Enter));
+        assert_eq!(app.hist.stack.len(), 3);
+    }
+
+    #[test]
+    fn history_ignores_mark_and_cleanup_keys() {
+        let mut app = history_app();
+        app.on_key(key(' '));
+        assert!(app.on_key(key('d')).is_none());
+        assert!(app.marks.is_empty());
+        assert_eq!(app.screen, Screen::Main);
+        assert_eq!(app.mode, Mode::History);
     }
 }

@@ -31,6 +31,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         match app.mode {
             Mode::Explore => explore::draw(f, body, app),
             Mode::Suggest => suggest::draw(f, body, app),
+            Mode::History => {}
         }
     }
     draw_footer(f, footer, app);
@@ -121,6 +122,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::Suggest => {
             " ↑↓/jk 移動  ⏎ 展開  space 標記  a 小項目  tab 切換  d 清理  r 重新掃描  ? 說明  q 離開"
         }
+        Mode::History => "",
     };
     let lines = vec![
         Line::from(info),
