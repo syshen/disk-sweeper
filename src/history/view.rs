@@ -86,7 +86,7 @@ pub fn segments(h: &History, cols: &[DayCol], dir: &str) -> Vec<Segment> {
     let Some(first) = recorded.next() else {
         return Vec::new();
     };
-    let last = recorded.last().unwrap_or(first);
+    let last = recorded.next_back().unwrap_or(first);
     let (first, last) = (&h.snaps[first], &h.snaps[last]);
     let size = |s: &super::Snapshot, c: &str| s.size_of(c).unwrap_or(0);
     let mut all: Vec<Segment> = children_of(h, cols, dir)
